@@ -75,6 +75,13 @@ pub struct PrintOptions {
     /// Areas of the active sheet to print instead of its print area, in order (Print Selection).
     pub ranges: Vec<RangeRef>,
     pub fit_to_page: Option<bool>,
+    /// Leave out the page columns that lie wholly to the right of a sheet's last used column,
+    /// which only the widening of the print range for overflowing text adds: their text is not
+    /// continued across pages, so they print empty or with only headers and footers. The page
+    /// column holding the last used column keeps its full width, overflow included; the scale,
+    /// the row bands and the page order stay as paginated, and the pages are numbered as printed.
+    /// Off by default, which prints every page column of the widened range.
+    pub skip_overflow_pages: bool,
 }
 
 impl PrintOptions {
@@ -90,7 +97,7 @@ impl PrintOptions {
                 ranges.push(RangeRef::parse(split_sheet(part.trim()).1.trim()).ok_or_else(|| bad(cmd, format!("not a range: `{r}`")))?);
             }
         }
-        Ok(PrintOptions { all_sheets, ranges, fit_to_page: bool_param(p, "fitToPage") })
+        Ok(PrintOptions { all_sheets, ranges, fit_to_page: bool_param(p, "fitToPage"), skip_overflow_pages: false })
     }
 }
 
@@ -265,9 +272,16 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
             margins[b] *= f;
         }
     }
-    let area = match range_override {
-        Some(r) => trim_full(sh, r),
-        None => print_range(sh).map(|r| grow_for_overflow(wb, si, sh, r)).unwrap_or(RangeRef::cell(CellRef::new(0, 0))),
+    // The last used column when the range was widened for overflowing text.
+    let (area, overflow_from) = match range_override {
+        Some(r) => (trim_full(sh, r), None),
+        None => match print_range(sh) {
+            Some(r) => {
+                let grown = grow_for_overflow(wb, si, sh, r);
+                (grown, (grown.end.col > r.end.col).then_some(r.end.col))
+            }
+            None => (RangeRef::cell(CellRef::new(0, 0)), None),
+        },
     };
     // A print area from a file or JSON can name coordinates past the grid; pagination walks every
     // line of the area (zero-height rows never fill a band), so it is held to the grid first.
@@ -330,7 +344,28 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
         }
         None => paginate(&mut lay, true),
     }
+    if opts.skip_overflow_pages
+        && let Some(last) = overflow_from
+    {
+        drop_overflow_bands(&mut lay, last);
+    }
     Some(lay)
+}
+
+/// Drops the column bands that start right of `last`, the last used column before the range was
+/// widened for overflowing text, and lays the pages out again over the bands left
+/// ([`PrintOptions::skip_overflow_pages`]).
+fn drop_overflow_bands(lay: &mut SheetLayout, last: u32) {
+    // Bands run left to right from the area's first column, which is at most `last`.
+    let keep = lay.col_bands.iter().take_while(|b| b.0 <= last).count().max(1);
+    if keep >= lay.col_bands.len() {
+        return;
+    }
+    lay.col_bands.truncate(keep);
+    if let Some(b) = lay.col_bands.last() {
+        lay.area.end.col = b.1;
+    }
+    lay.pages = page_sequence(lay.row_bands.len(), keep, lay.settings.page_order, MAX_PAGES);
 }
 
 /// The pages of a sheet `rows` pages tall and `cols` pages wide as (row band, column band), in
